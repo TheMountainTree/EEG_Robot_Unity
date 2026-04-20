@@ -157,7 +157,10 @@ public class ROS2UnityComponent : MonoBehaviour
     void OnApplicationQuit()
     {
         quitting = true;
-        ros2forUnity.DestroyROS2ForUnity();
+        if (ros2forUnity != null)
+        {
+            ros2forUnity.DestroyROS2ForUnity();
+        }
     }
 }
 

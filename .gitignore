@@ -1,0 +1,18 @@
+# Unity 缓存文件夹（不需要版本控制）
+Library/
+Temp/
+obj/
+Logs/
+MemoryCaptures/
+Recordings/
+
+# IDE 配置文件
+.vs/
+.vscode/
+*.csproj
+*.sln
+*.user
+*.userprefs
+
+# 自动生成的文件
+UserSettings/Layouts/

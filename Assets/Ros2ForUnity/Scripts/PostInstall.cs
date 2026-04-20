@@ -54,8 +54,22 @@ internal class PostInstall : IPostprocessBuildWithReport
                                     .Where(path => soWithVersionReg.IsMatch(path))
                                     .ToList();
             foreach (var libPath in versionedLibs) {
-                FileUtil.CopyFileOrDirectory(
-                    libPath, outputDir + "/" + execFilename + "_Data/Plugins/" + Path.GetFileName(libPath));
+                // 1. 先将长长的目标路径提取为一个清晰的字符串变量
+                string destPath = outputDir + "/" + execFilename + "_Data/Plugins/" + Path.GetFileName(libPath);
+
+                // 2. 核心防御：检查该路径下是否已经存在同名文件或文件夹
+                if (!System.IO.File.Exists(destPath) && !System.IO.Directory.Exists(destPath))
+                {
+                    // 只有当目标位置干干净净时，才让 Unity 去执行拷贝
+                    FileUtil.CopyFileOrDirectory(libPath, destPath);
+                }
+                else
+                {
+                    // 可选：打印一条友好的提示，让你在打包日志里明确看到冲突被成功拦截了
+                    UnityEngine.Debug.Log($"[PostInstall 安全拦截] 文件已存在，跳过重复拷贝: {Path.GetFileName(libPath)}");
+                }
+                //FileUtil.CopyFileOrDirectory(
+                //    libPath, outputDir + "/" + execFilename + "_Data/Plugins/" + Path.GetFileName(libPath));
             }
         } else {
             FileUtil.CopyFileOrDirectory(

@@ -6,185 +6,219 @@ using RosImage = sensor_msgs.msg.Image;
 using System.Collections;
 using System.Collections.Generic;
 using System.Net.Sockets;
-using System.Net;
+using System;
 
 public class ROS2SSVEPImageStimulator : MonoBehaviour
 {
-    public RawImage[] imageUIs;      // 长度应为 6
-    public UnityEngine.UI.Image[] frameUIs;         // 长度应为 6
-    public GameObject stimulusPanel; // 拖拽 StimulusPanel 到这里
+    public ROS2UnityComponent ros2UnityComponent;
+    public RawImage[] imageUIs;  // expected length >= 8, active: 0,1,2,4,5,6
+    public UnityEngine.UI.Image[] frameUIs;
+    public GameObject stimulusPanel;
 
     public float[] ssvepFrequencies = { 8f, 10f, 12f, 15f, 20f, 30f, 40f, 45f };
-    private Coroutine[] ssvepCoroutines;
 
+    // trigger UDP (for data logger/decoder)
+    public string udpTargetIP = "127.0.0.1";
+    public int udpTargetPort = 9999;
+    // trial-start UDP (for central controller timing start)
+    public string udpAckTargetIP = "127.0.0.1";
+    public int udpAckPort = 10000;
+    public bool useReliableQos = true;
 
-    // === UDP Trigger Settings (替代 COM) ===
-    public string udpTargetIP = "192.168.10.3"; // 接收端的 IP 地址
-    public int udpTargetPort = 9999;             // 接收端监听的 UDP 端口
-
-    // 要显示的6个索引（跳过3）
     private readonly int[] targetIndices = { 0, 1, 2, 4, 5, 6 };
-
-
-    // 内部状态
-    private List<Texture2D> receivedTextures = new List<Texture2D>();
-    private bool isBatchCompleted = false;
-    private int width, height;
-    private byte[] latestData;
-
-
-
-    private UdpClient udpSender;
-    private GameObject[] stimulusCells;
-    private ROS2Node node;
-    private ISubscription<RosImage> subscription;
-    // private bool newImageReceived = false;
-    private Texture2D texture;
-
-    private readonly int[][] rows = new int[][] {
+    private readonly int[][] rows = new int[][]
+    {
         new int[] {0, 1, 2, 3},
         new int[] {4, 5, 6, 7}
     };
 
-    private readonly int[][] cols = new int[][] {
+    private readonly int[][] cols = new int[][]
+    {
         new int[] {0, 4},
         new int[] {1, 5},
         new int[] {2, 6},
         new int[] {3, 7}
     };
-    int[] frameCounters;
-    int[] framesPerCycle; // 每一个频率对应的 帧数
 
-    public float stimulationDuration = 2f;  // 单次刺激时长（秒）
-    private int durationFrames;             // duration 对应多少帧
-    private int globalFrameCounter = 0;     // 全局帧计数
+    private UdpClient udpSender;
+    private ROS2Node node;
+    private ISubscription<RosImage> subscription;
+
+    private List<Texture2D> receivedTextures = new List<Texture2D>(new Texture2D[6]);
+    private bool isBatchCompleted = false;
+    private int currentTrialId = -1;
+    private int currentTargetId = -1;
+    private HashSet<int> receivedImgIndices = new HashSet<int>(); // 1..6
+
+    private Queue<byte[]> pendingImageData = new Queue<byte[]>();
+    private Queue<(int width, int height)> pendingImageSizes = new Queue<(int, int)>();
+    private Queue<string> pendingFrameIds = new Queue<string>();
+    private object queueLock = new object();
+
+    private Coroutine[] ssvepCoroutines;
 
     void Start()
     {
         if (stimulusPanel == null || imageUIs == null || frameUIs == null)
         {
-            Debug.LogError("请在 Inspector 中为 imageUIs、frameUIs 和 stimulusPanel 赋值！");
+            Debug.LogError("Assign imageUIs/frameUIs/stimulusPanel in Inspector.");
             enabled = false;
             return;
         }
 
-        // 确保初始隐藏
         stimulusPanel.SetActive(false);
-
-        // 初始化 frame 为透明
         SetAllFramesAlpha(0f);
-        
-                      
-        // 初始化 UDP 发送器
+        StartNewBatch(true);
+
         try
         {
             udpSender = new UdpClient();
-            Debug.Log($"UDP sender initialized to {udpTargetIP}:{udpTargetPort}");
+            Debug.Log($"UDP sender initialized trigger={udpTargetIP}:{udpTargetPort}, ack={udpAckTargetIP}:{udpAckPort}");
         }
-        catch (System.Exception e)
+        catch (Exception e)
         {
             Debug.LogError("Failed to initialize UDP client: " + e.Message);
             udpSender = null;
         }
 
-        var ros2Unity = GetComponent<ROS2UnityComponent>() ??
-                        FindObjectOfType<ROS2UnityComponent>();
-        node = ros2Unity.CreateNode("p300_image_receiver");
-        var imageQos = new QualityOfServiceProfile();
-        imageQos.SetHistory(HistoryPolicy.QOS_POLICY_HISTORY_KEEP_LAST, 10);
-        imageQos.SetReliability(ReliabilityPolicy.QOS_POLICY_RELIABILITY_BEST_EFFORT);
-        subscription = node.CreateSubscription<RosImage>(
-            "/image_seg",
-            OnImageReceived,
-            imageQos
-        );
-
-        // int refresh = Screen.currentResolution.refreshRate;
-        int refresh = Screen.currentResolution.refreshRate;
-
-        framesPerCycle = new int[ssvepFrequencies.Length];
-        frameCounters = new int[ssvepFrequencies.Length];
-
-        for (int i = 0; i < ssvepFrequencies.Length; i++)
+        if (ros2UnityComponent == null)
         {
-            framesPerCycle[i] = Mathf.RoundToInt(refresh / ssvepFrequencies[i]);
+            ros2UnityComponent = FindObjectOfType<ROS2UnityComponent>();
+        }
+        if (ros2UnityComponent == null)
+        {
+            Debug.LogError("ROS2UnityComponent not found.");
+            enabled = false;
+            return;
         }
 
-        durationFrames = Mathf.RoundToInt(refresh * stimulationDuration);
+        node = ros2UnityComponent.CreateNode("ssvep_image_receiver");
+        var imageQos = new QualityOfServiceProfile();
+        imageQos.SetHistory(HistoryPolicy.QOS_POLICY_HISTORY_KEEP_LAST, 10);
+        imageQos.SetReliability(
+            useReliableQos
+                ? ReliabilityPolicy.QOS_POLICY_RELIABILITY_RELIABLE
+                : ReliabilityPolicy.QOS_POLICY_RELIABILITY_BEST_EFFORT
+        );
+        Debug.Log($"SSVEP image subscriber QoS reliability: {(useReliableQos ? "RELIABLE" : "BEST_EFFORT")}");
+        subscription = node.CreateSubscription<RosImage>("/image_seg", OnImageReceived, imageQos);
 
     }
-
-
-    private Queue<byte[]> pendingImageData = new Queue<byte[]>();
-    private Queue<(int width, int height)> pendingImageSizes = new Queue<(int, int)>();
-    private object queueLock = new object(); // 用于线程安全
-
 
     void OnImageReceived(RosImage msg)
     {
         if (msg.Encoding != "bgr8")
         {
-            Debug.LogWarning("Expected BGR8 encoding");
+            Debug.LogWarning("Expected bgr8");
             return;
         }
 
-        // 只做轻量级操作：复制数据到临时缓冲区
         byte[] dataCopy = new byte[msg.Data.Length];
         System.Buffer.BlockCopy(msg.Data, 0, dataCopy, 0, msg.Data.Length);
-
-        // 线程安全地加入队列
         lock (queueLock)
         {
             pendingImageData.Enqueue(dataCopy);
             pendingImageSizes.Enqueue(((int)msg.Width, (int)msg.Height));
+            pendingFrameIds.Enqueue(msg.Header != null ? msg.Header.Frame_id : "");
         }
     }
 
-
-     void ProcessAndStoreTexture()
+    void Update()
     {
-        Texture2D tex = new Texture2D(width, height, TextureFormat.RGB24, false);
-        int pixelCount = width * height;
-        byte[] rgbData = new byte[latestData.Length];
-
-        for (int i = 0; i < pixelCount; i++)
+        lock (queueLock)
         {
-            int idx = i * 3;
-            rgbData[idx + 0] = latestData[idx + 2]; // R
-            rgbData[idx + 1] = latestData[idx + 1]; // G
-            rgbData[idx + 2] = latestData[idx + 0]; // B
-        }
+            while (pendingImageData.Count > 0)
+            {
+                byte[] data = pendingImageData.Dequeue();
+                var (w, h) = pendingImageSizes.Dequeue();
+                string frameId = pendingFrameIds.Dequeue();
 
-        tex.LoadRawTextureData(rgbData);
-        tex.Apply();
+                int trialId, imgIdx, targetId;
+                string cmd;
+                if (!TryParseFrameMeta(frameId, out trialId, out imgIdx, out targetId, out cmd))
+                {
+                    continue;
+                }
 
-        receivedTextures.Add(tex);
+                if (cmd == "stop")
+                {
+                    if (currentTrialId > 0 && trialId == currentTrialId)
+                    {
+                        StopCurrentStimulationVisuals(sendEndTrigger: true);
+                        ResetBatchState_NoLock(clearPending: false);
+                    }
+                    continue;
+                }
 
-        // 如果已经收到6张，标记批次完成
-        if (receivedTextures.Count >= 6)
-        {
-            isBatchCompleted = true;
-            AssignTexturesToUI();
-            StartStimulation();
+                if (currentTrialId < 0)
+                {
+                    currentTrialId = trialId;
+                    currentTargetId = targetId;
+                }
+                if (trialId != currentTrialId)
+                {
+                    if (trialId > currentTrialId)
+                    {
+                        StopCurrentStimulationVisuals(sendEndTrigger: true);
+                        // Already inside queueLock: reset without re-locking to avoid deadlock.
+                        // Keep pending queue, otherwise we may drop the rest of this new trial's images.
+                        ResetBatchState_NoLock(clearPending: false);
+                        currentTrialId = trialId;
+                        currentTargetId = targetId;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+
+                if (imgIdx < 1 || imgIdx > 6 || receivedImgIndices.Contains(imgIdx))
+                {
+                    continue;
+                }
+
+                Texture2D tex = new Texture2D(w, h, TextureFormat.RGB24, false);
+                int pixelCount = w * h;
+                byte[] rgb = new byte[data.Length];
+                for (int i = 0; i < pixelCount; i++)
+                {
+                    int idx = i * 3;
+                    rgb[idx + 0] = data[idx + 2];
+                    rgb[idx + 1] = data[idx + 1];
+                    rgb[idx + 2] = data[idx + 0];
+                }
+                tex.LoadRawTextureData(rgb);
+                tex.Apply();
+
+                receivedTextures[imgIdx - 1] = tex;
+                receivedImgIndices.Add(imgIdx);
+
+                if (!isBatchCompleted && receivedImgIndices.Count >= 6)
+                {
+                    isBatchCompleted = true;
+                    AssignTexturesToUI();
+                    StartStimulation();
+                }
+            }
         }
     }
 
     void AssignTexturesToUI()
     {
-        // 确保 imageUIs 足够长
         if (imageUIs == null || imageUIs.Length <= 6)
         {
-            Debug.LogError("imageUIs array too short!");
+            Debug.LogError("imageUIs array too short");
             return;
         }
 
         for (int i = 0; i < targetIndices.Length; i++)
         {
             int uiIndex = targetIndices[i];
-            if (i < receivedTextures.Count)
+            Texture2D tex = receivedTextures[i];
+            if (tex != null)
             {
-                imageUIs[uiIndex].texture = receivedTextures[i];
-                imageUIs[uiIndex].gameObject.SetActive(true); // 可选：激活
+                imageUIs[uiIndex].texture = tex;
+                imageUIs[uiIndex].gameObject.SetActive(true);
             }
             else
             {
@@ -193,21 +227,17 @@ public class ROS2SSVEPImageStimulator : MonoBehaviour
             }
         }
 
-        // 可选：隐藏第3个（index=3）
-        if (imageUIs.Length > 3)
-            imageUIs[3].gameObject.SetActive(false);
+        if (imageUIs.Length > 3) imageUIs[3].gameObject.SetActive(false);
+        if (imageUIs.Length > 7) imageUIs[7].gameObject.SetActive(false);
     }
 
     void StartStimulation()
     {
-        if (stimulusPanel != null)
-            stimulusPanel.SetActive(true);
-
-
-        globalFrameCounter = 0;   // <<< 重置计数
-
+        if (stimulusPanel != null) stimulusPanel.SetActive(true);
         StopAllCoroutines();
         ssvepCoroutines = new Coroutine[frameUIs.Length];
+        SendTrigger(100 + Mathf.Max(1, currentTargetId)); // trial start marker with target
+        SendTrialStarted();
 
         for (int i = 0; i < frameUIs.Length; i++)
         {
@@ -216,117 +246,128 @@ public class ROS2SSVEPImageStimulator : MonoBehaviour
                 ssvepCoroutines[i] = StartCoroutine(SSVEPFlash(i, ssvepFrequencies[i]));
             }
         }
-
     }
 
     IEnumerator SSVEPFlash(int index, float frequency)
     {
-        int frames = Mathf.RoundToInt(Screen.currentResolution.refreshRate / frequency);
-        int halfFrames = frames / 2;
+        int frames = Mathf.Max(2, Mathf.RoundToInt(Screen.currentResolution.refreshRate / frequency));
+        int halfFrames = Mathf.Max(1, frames / 2);
         int counter = 0;
 
         while (true)
         {
-            // ===== 全局到达时长，停止所有闪烁 =====
-            if (globalFrameCounter >= durationFrames)
-            {
-                StopAllFlicker();
-                yield break;
-            }
-
-            // ===== 基于帧计数控制闪烁 =====
-            if (counter < halfFrames)
-                frameUIs[index].color = new Color(1,1,1,1f);
-            else
-                frameUIs[index].color = new Color(1,1,1,0.1f);
+            frameUIs[index].color = counter < halfFrames
+                ? new Color(1, 1, 1, 1f)
+                : new Color(1, 1, 1, 0.1f);
 
             counter++;
-            if (counter >= frames)
-                counter = 0;
-
-            // 每帧增加全局计数
-            globalFrameCounter++;
-
-            yield return null;  // 下一帧继续
+            if (counter >= frames) counter = 0;
+            yield return null;
         }
     }
 
-    public void StartNewBatch()
+    void StopCurrentStimulationVisuals(bool sendEndTrigger)
+    {
+        StopAllCoroutines();
+        for (int i = 0; i < frameUIs.Length; i++)
+        {
+            frameUIs[i].color = new Color(1, 1, 1, 0f);
+        }
+        if (stimulusPanel != null) stimulusPanel.SetActive(false);
+        if (sendEndTrigger && currentTargetId > 0)
+        {
+            SendTrigger(200 + Mathf.Max(1, currentTargetId)); // trial end marker with target
+        }
+    }
+
+    void StartNewBatch(bool clearPending)
     {
         lock (queueLock)
+        {
+            ResetBatchState_NoLock(clearPending);
+        }
+    }
+
+    void ResetBatchState_NoLock(bool clearPending)
+    {
+        if (clearPending)
         {
             pendingImageData.Clear();
             pendingImageSizes.Clear();
+            pendingFrameIds.Clear();
         }
 
-        receivedTextures.Clear();
+        foreach (var tex in receivedTextures)
+        {
+            if (tex != null) Destroy(tex);
+        }
+        receivedTextures = new List<Texture2D>(new Texture2D[6]);
+        receivedImgIndices.Clear();
         isBatchCompleted = false;
-
-        for (int i = 0; i < frameCounters.Length; i++)
-        {
-            frameCounters[i] = 0;
-        }
-
-
-        // 清空 UI
-        if (imageUIs != null)
-        {
-            foreach (var img in imageUIs)
-            {
-                if (img != null) img.texture = null;
-            }
-        }
-
-        if (stimulusPanel != null)
-            stimulusPanel.SetActive(false);
-
+        currentTrialId = -1;
+        currentTargetId = -1;
         SetAllFramesAlpha(0f);
     }
 
-
-    void Update()
+    bool TryParseFrameMeta(string frameId, out int trialId, out int imgIdx, out int targetId, out string cmd)
     {
-        // 消费所有待处理图像（通常一次只有一张）
-        lock (queueLock)
+        trialId = -1;
+        imgIdx = -1;
+        targetId = -1;
+        cmd = "";
+        if (string.IsNullOrEmpty(frameId)) return false;
+
+        string[] parts = frameId.Split(';');
+        foreach (string part in parts)
         {
-            while (pendingImageData.Count > 0 && !isBatchCompleted)
-            {
-                byte[] data = pendingImageData.Dequeue();
-                var (w, h) = pendingImageSizes.Dequeue();
-
-                // 主线程安全：创建 Texture2D
-                Texture2D tex = new Texture2D(w, h, TextureFormat.RGB24, false);
-
-                // 转 BGR -> RGB
-                int pixelCount = w * h;
-                byte[] rgb = new byte[data.Length];
-                for (int i = 0; i < pixelCount; i++)
-                {
-                    int idx = i * 3;
-                    rgb[idx + 0] = data[idx + 2]; // R
-                    rgb[idx + 1] = data[idx + 1]; // G
-                    rgb[idx + 2] = data[idx + 0]; // B
-                }
-
-                tex.LoadRawTextureData(rgb);
-                tex.Apply();
-
-                // 存入已接收列表
-                receivedTextures.Add(tex);
-
-                // 如果收满6张，分配并启动刺激
-                if (receivedTextures.Count >= 6)
-                {
-                    isBatchCompleted = true;
-                    AssignTexturesToUI();
-                    StartStimulation();
-                }
-            }
+            string[] kv = part.Split('=');
+            if (kv.Length != 2) continue;
+            string key = kv[0].Trim().ToLowerInvariant();
+            string val = kv[1].Trim();
+            if (key == "trial") int.TryParse(val, out trialId);
+            else if (key == "img") int.TryParse(val, out imgIdx);
+            else if (key == "target") int.TryParse(val, out targetId);
+            else if (key == "image_id") int.TryParse(val, out targetId);
+            else if (key == "cmd") cmd = val.ToLowerInvariant();
         }
-        
+
+        if (cmd == "stop")
+        {
+            return trialId > 0;
+        }
+        return trialId > 0 && imgIdx > 0 && targetId > 0;
     }
 
-    
+    void SendTrigger(int value)
+    {
+        if (udpSender == null) return;
+        try
+        {
+            byte[] data = new byte[] { (byte)Mathf.Clamp(value, 0, 255) };
+            udpSender.Send(data, data.Length, udpTargetIP, udpTargetPort);
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("Send trigger failed: " + e.Message);
+        }
+    }
+
+    void SendTrialStarted()
+    {
+        if (udpSender == null || currentTrialId <= 0) return;
+        try
+        {
+            string ack = $"trial_started={currentTrialId}";
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes(ack);
+            udpSender.Send(payload, payload.Length, udpAckTargetIP, udpAckPort);
+            Debug.Log($"Sent ack: {ack} to {udpAckTargetIP}:{udpAckPort}");
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("Send trial_started failed: " + e.Message);
+        }
+    }
+
     void SetAllFramesAlpha(float alpha)
     {
         for (int i = 0; i < frameUIs.Length; i++)
@@ -335,23 +376,11 @@ public class ROS2SSVEPImageStimulator : MonoBehaviour
         }
     }
 
-    void StopAllFlicker()
-    {
-        StopAllCoroutines();
-
-        for (int i = 0; i < frameUIs.Length; i++)
-            frameUIs[i].color = new Color(1,1,1,0f);
-
-        stimulusPanel.SetActive(false);
-
-        Debug.Log("单次刺激结束 → 等待下一批图片");
-    }
-
-
     void OnDestroy()
     {
+        StopCurrentStimulationVisuals(sendEndTrigger: false);
         subscription?.Dispose();
-        (node as System.IDisposable)?.Dispose();
-        udpSender?.Close(); // 关闭 UDP
+        (node as IDisposable)?.Dispose();
+        udpSender?.Close();
     }
 }
